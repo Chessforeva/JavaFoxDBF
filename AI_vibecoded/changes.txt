@@ -1,0 +1,26 @@
+=======================================
+===    AI remarks while porting to C
+=======================================
+
+Java behaviour: SEEK() returns true for a missing key
+	In C: returns false, still positioned on the nearest record
+
+Java behaviour: Reopening a Visual FoxPro table with a memo treats it as having a CDX, and crashes
+	In C: only the CDX flag bit is checked
+
+Java behaviour: Inserting the same key twice in a row hangs
+	In C: both records are indexed
+
+Java behaviour: append_blank() writes extra bytes after I, B, T, Y fields
+	In C: correct record length, and the IDX is updated
+
+Java behaviour: CDX seek fails on a small tag (my test file, 6-character key)
+	In C: finds the record
+
+Java behaviour: 123456 in an N(5) field is stored as 23456
+	In C: stored as *****
+
+AI: I also fixed some smaller things from reading the code.
+ Currency values are now rounded rather than cut off (0.0029 could be saved as 0.0028),
+ and damaged files are bounds-checked in the main places.
+
