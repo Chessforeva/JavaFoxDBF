@@ -11,7 +11,8 @@ Disclaimer: use it on Your own risk
 
 Maybe it damages FoxPro files. I don't know. But there was obvious (to me) work to be done to make it usable for python (and maybe Lua later).
 So, I am doing it.
-It is not a multi-user database in a usual way, it is for my calculations (seek,count,sort). 
+It is not a multi-user database in a usual way, it is for my calculations (index,seek,count,sort).
+
 
 foxdbf.h - the ported version of this .java project + CDX writing + PACK, REINDEX, ERASE
 
@@ -22,4 +23,7 @@ foxdbf.h - the ported version of this .java project + CDX writing + PACK, REINDE
 
 You can test it on [Colab](https://colab.research.google.com/drive/15Y2onxS3MYCHEelwxPvcvMtrvhZQUISj?usp=sharing)
 
-3) Lua via dll library on Windows - ToDo:
+3) Windows DLL library foxdbf.dll (64 bit)
+
+Open Win64 folder and look for .bat files - these are samples for python and lua.
+
