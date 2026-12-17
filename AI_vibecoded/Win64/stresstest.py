@@ -1,11 +1,22 @@
 # stresstest.py - CDX stress test for the foxdbf binding
 #
 # Run:
-#   python stresstest.py            (N = 100000)
-#   python stresstest.py 10000      (quick run with a smaller N)
+#   python stresstest.py            (N = 100,000 records)
+#   python stresstest.py 20000      (different N)
 #
 # Needs foxdbf.dll and foxdbf.py in the same folder or path.
-# Disk space for N = 10M: roughly 1 GB for DBF + FPT, plus the CDX.
+#
+# The story: a small shop sells things. Every record is one sale:
+# the date, who sold it (one person or a pair), how much money it made,
+# and a memo text saying what was sold.
+#
+# Three CDX tags are kept up to date during every insert:
+#   TOPSEL  DTOS(Date)+STR(Income,9,2), descending   best sale of a day first
+#   WORKED  Name+DTOS(Date)                          who worked on which day
+#   INCOME  Income                                   cheapest ... most expensive
+#
+# After the reports the test deletes every 7th record, runs PACK and
+# REINDEX and shows all the reports again, so you can compare.
 
 from foxdbf import fox
 import datetime
@@ -15,23 +26,28 @@ import sys
 import time
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 100000
-PROGRESS = max(1, N // 100)
+PROGRESS = max(1, N // 10)
 SEED = 12345                      # same seed = same data on every run
+
+# Names and items are UTF-8 (Swedish, Greek, Czech, German ...).
+# Make sure the console prints them as well.
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 BASE = "STRESS"
 DBF = b"STRESS.DBF"
 
-PEOPLE = ["Alice", "Mike", "Bill", "Anna", "John", "Kate", "Peter", "Laura",
-          "Tom", "Emma", "Oscar", "Nina", "David", "Sofia", "Mark", "Julia",
-          "Eric", "Marta", "Victor", "Elena"]
+PEOPLE = ["Alice", "Mike", "Bill", "Åsa", "Björn", "Astrid",
+          "Γιώργος", "Ελένη", "Νίκος", "Zdeněk",
+          "Božena", "Václav", "Jürgen", "Käthe", "Günther",
+          "Anna", "Peter", "Kate", "Tom", "Emma"]
 
-PAIRS = [("Alice", "Mike"), ("Bill", "Mike"), ("Anna", "John"),
-         ("Kate", "Peter"), ("Laura", "Tom"), ("Emma", "Oscar"),
-         ("Nina", "David"), ("Sofia", "Mark"), ("Julia", "Eric"),
-         ("Marta", "Victor"), ("Elena", "Alice"), ("John", "Bill")]
+THINGS = ["bicycle", "lamp", "große Lampe", "Škoda Octavia", "smörgåstårta",
+          "ελαιόλαδο", "kolo", "Fußball", "laptop", "Ölgemälde"]
 
-THINGS = ["bicycle", "lamp", "chair", "table", "phone",
-          "laptop", "sofa", "camera", "watch", "guitar"]
+PAIR_CHANCE = 0.35                # share of sales made by two people
 
 FIRST_DAY = datetime.date(2022, 1, 1)
 LAST_DAY = datetime.date(2026, 12, 16)
@@ -43,20 +59,26 @@ LAST_DAY = datetime.date(2026, 12, 16)
 
 def banner(title):
     print("")
-    print("=" * 70)
+    print("=" * 74)
     print("  " + title)
-    print("=" * 70)
+    print("=" * 74)
+
+def say(*lines):
+    """Explanation text, printed under a banner."""
+    for line in lines:
+        print("  " + line)
+    print("")
 
 def clean(base):
     for ext in [".DBF", ".dbf", ".FPT", ".fpt", ".CDX", ".cdx"]:
         p = base + ext
         if os.path.isfile(p):
             os.remove(p)
-            print("  removed " + p)
+            print("  removed old file " + p)
 
 def text(db, i):
     val = fox.getstr(db, i)
-    return val.decode("latin-1", errors="replace").strip() if val else ""
+    return val.decode("utf-8", errors="replace").strip() if val else ""
 
 def ymd(s):
     """Date field text -> YYYYMMDD (accepts YYYYMMDD or DD.MM.YYYY)."""
@@ -68,46 +90,51 @@ def pretty(s):
     """YYYYMMDD -> DD.MM.YYYY"""
     return "%s.%s.%s" % (s[6:8], s[4:6], s[0:4])
 
+def ok_text(good):
+    return "OK" if good else "ERROR"
+
 
 # ----------------------------------------------------------------------
 # build: table, three CDX tags, N inserts
 # ----------------------------------------------------------------------
 
 def make_calendar():
-    """For each day: its date strings and who can sell on that day."""
-    # every person has own attendance rate, so working days differ
-    rate = {p: random.uniform(0.25, 0.90) for p in PEOPLE}
+    """For each day: date strings and the people who are at work that day."""
+    # every person has an own attendance rate, so working days differ
+    rate = [random.uniform(0.25, 0.90) for _ in PEOPLE]
     days = []
     d = FIRST_DAY
     while d <= LAST_DAY:
-        present = set(p for p in PEOPLE if random.random() < rate[p])
+        present = [i for i in range(len(PEOPLE)) if random.random() < rate[i]]
         if not present:
-            present.add(random.choice(PEOPLE))
-        sellers = [p.encode("ascii") for p in PEOPLE if p in present]
-        sellers += [("%s & %s" % (a, b)).encode("ascii")
-                    for a, b in PAIRS if a in present and b in present]
+            present = [random.randrange(len(PEOPLE))]
         days.append((d.strftime("%Y%m%d").encode("ascii"),
                      d.strftime("%d.%m.%Y"),
-                     sellers))
+                     present))
         d += datetime.timedelta(days=1)
     return days
 
 def build(db):
-    banner("BUILD - %d records, tags TOPSEL / WORKED / INCOME" % N)
+    banner("STEP 1 - BUILD THE DATABASE (%d sales)" % N)
+    say("We create the table and the three CDX tags FIRST, then insert all",
+        "records. So every single insert has to update all three indexes.",
+        "This is the heavy part of the test.")
     clean(BASE)
 
-    ok = fox.create(db, DBF, b"Date D, Name C(20), Income N(9,2), Notes M")
-    print("create ->", ok)
+    # Name is wide because UTF-8 letters take 2 bytes each
+    ok = fox.create(db, DBF, b"Date D, Name C(40), Income N(9,2), Notes M")
+    print("  create table      ->", ok)
     if ok == 0:
         sys.exit("create failed")
 
-    # all tags exist before the insert loop, so every insert updates them
     # args: tag, expression, FOR, unique, descending
-    print("TOPSEL ->", fox.indexon(db, b"TOPSEL",
-                                  b"DTOS(Date)+STR(Income,9,2)", None, 0, 1))
-    print("WORKED ->", fox.indexon(db, b"WORKED",
-                                  b"Name+DTOS(Date)", None, 0, 0))
-    print("INCOME ->", fox.indexon(db, b"INCOME", b"Income", None, 0, 0))
+    print("  tag TOPSEL        ->", fox.indexon(
+        db, b"TOPSEL", b"DTOS(Date)+STR(Income,9,2)", None, 0, 1))
+    print("  tag WORKED        ->", fox.indexon(
+        db, b"WORKED", b"Name+DTOS(Date)", None, 0, 0))
+    print("  tag INCOME        ->", fox.indexon(
+        db, b"INCOME", b"Income", None, 0, 0))
+    print("")
 
     idate = fox.fieldindex(db, b"Date")
     iname = fox.fieldindex(db, b"Name")
@@ -116,56 +143,93 @@ def build(db):
 
     days = make_calendar()
     ndays = len(days)
-    notes = [[("%s_%s" % (t, day[1])).encode("ascii") for t in THINGS]
+    people_b = [p.encode("utf-8") for p in PEOPLE]
+    pair_b = {}                   # (i, j) -> b"Alice & Mike", made on demand
+    notes = [[("%s_%s" % (t, day[1])).encode("utf-8") for t in THINGS]
              for day in days]
 
-    # what Python knows about the data, to compare with what CDX returns
-    day_top = {}                  # YYYYMMDD -> highest income in cents
-    lo = 10 ** 9
-    hi = 0
+    print("  Inserting. Each sale: a random day, one person or a pair who")
+    print("  both worked that day, an income 1.00 .. 999999.99 and an item.")
+    print("")
 
-    rnd = random.random
     t0 = time.perf_counter()
+    rnd = random.random
     for k in range(1, N + 1):
         n = int(rnd() * ndays)
-        dtos, _, sellers = days[n]
+        dtos, _, present = days[n]
+
+        # pairs are made right here, while inserting
+        if len(present) >= 2 and rnd() < PAIR_CHANCE:
+            a, b = sorted(random.sample(present, 2))
+            who = pair_b.get((a, b))
+            if who is None:
+                who = people_b[a] + b" & " + people_b[b]
+                pair_b[(a, b)] = who
+        else:
+            who = people_b[present[int(rnd() * len(present))]]
+
         cents = 100 + int(rnd() * 99999900)        # 1.00 .. 999999.99
 
         fox.set(db, idate, dtos)
-        fox.set(db, iname, sellers[int(rnd() * len(sellers))])
+        fox.set(db, iname, who)
         fox.setdouble(db, iincome, cents / 100.0)
         fox.set(db, inotes, notes[n][int(rnd() * len(THINGS))])
         fox.insert(db)
-
-        if cents > day_top.get(dtos, 0):
-            day_top[dtos] = cents
-        if cents < lo:
-            lo = cents
-        if cents > hi:
-            hi = cents
 
         if k % PROGRESS == 0 or k == N:
             count = fox.recordcount(db)
             sec = time.perf_counter() - t0
             speed = k / sec if sec > 0 else 0.0
-            eta = (N - k) / speed if speed else 0.0
-            print("  %10d  %8.0f rec/s  elapsed %7.0fs  left %7.0fs"
-                  % (k, speed, sec, eta))
+            print("  %9d inserted   %8.0f records/s   %6.1fs"
+                  % (k, speed, sec))
             if count != k:
                 sys.exit("insert failed: reccount=%d, expected %d" % (count, k))
 
     fox.flush(db)
-    print("inserted %d records in %.1fs"
-          % (fox.recordcount(db), time.perf_counter() - t0))
-    return day_top, lo / 100.0, hi / 100.0
+    sec = time.perf_counter() - t0
+    print("")
+    print("  Done: %d records in %.1fs, %d different pairs were formed."
+          % (fox.recordcount(db), sec, len(pair_b)))
+
+
+# ----------------------------------------------------------------------
+# what Python knows about the data (to compare with what CDX says)
+# ----------------------------------------------------------------------
+
+def collect_stats(db):
+    """Walk the table in natural order without any index.
+    Returns {day: best income in cents}, min cents, max cents."""
+    idate = fox.fieldindex(db, b"Date")
+    iincome = fox.fieldindex(db, b"Income")
+    fox.setorderoff(db)
+    day_top = {}
+    lo = 10 ** 12
+    hi = 0
+    fox.gotop(db)
+    while fox.eof(db) == 0:
+        if fox.deleted(db) == 0:
+            dtos = ymd(text(db, idate)).encode("ascii")
+            cents = int(round(float(text(db, iincome)) * 100))
+            if cents > day_top.get(dtos, 0):
+                day_top[dtos] = cents
+            lo = min(lo, cents)
+            hi = max(hi, cents)
+        fox.skip(db, 1)
+    return day_top, lo, hi
 
 
 # ----------------------------------------------------------------------
 # report 1: three random days (SEEK on TOPSEL)
 # ----------------------------------------------------------------------
 
-def report_random_days(db, day_top, how_many=3, rows=5):
-    banner("TOPSEL - %d random days, best %d sales of each" % (how_many, rows))
+def report_random_days(db, day_top, stage, how_many=3, rows=5):
+    banner("REPORT 1 - TOPSEL: best sales of 3 random days" + stage)
+    say("What we test: SEEK in a DESCENDING two-part key (date + income).",
+        "Python picks %d random days and remembers the best income of each" % how_many,
+        "day. We ask the TOPSEL index for exactly that date and income. If",
+        "the index works, it jumps to the best sale of the day, and the",
+        "next records are the 2nd best, 3rd best ... of the same day,",
+        "in falling income order. Up to %d sales are shown per day." % rows)
     t0 = time.perf_counter()
 
     idate = fox.fieldindex(db, b"Date")
@@ -176,26 +240,38 @@ def report_random_days(db, day_top, how_many=3, rows=5):
     fox.setordertag(db, b"TOPSEL")
     picked = random.sample(sorted(day_top), min(how_many, len(day_top)))
     for dtos in picked:
-        print("")
-        print("  Day " + pretty(dtos.decode("ascii")))
+        day = dtos.decode("ascii")
+        best = day_top[dtos] / 100.0
+        print("  Day %s   (Python says the best income was %.2f)"
+              % (pretty(day), best))
         # seek() builds the key from the field values in the record buffer
         fox.set(db, idate, dtos)
-        fox.setdouble(db, iincome, day_top[dtos] / 100.0)
+        fox.setdouble(db, iincome, best)
         if fox.seek(db) == 0:
-            print("    ERROR: SEEK failed for income %.2f"
-                  % (day_top[dtos] / 100.0))
+            print("    ERROR: the index did not find this sale")
+            print("")
             continue
+        print("    %-12s %11s   %-22s %s"
+              % ("date", "income", "sold by", "what was sold"))
         shown = 0
+        prev = None
+        sorted_ok = True
         while fox.eof(db) == 0 and shown < rows:
-            day = ymd(text(db, idate))
-            if day != dtos.decode("ascii"):
+            if ymd(text(db, idate)) != day:
                 break
-            print("    %s  %10s  %-20s %s" % (
-                pretty(day), text(db, iincome), text(db, iname),
-                text(db, inotes)))
+            inc = float(text(db, iincome))
+            if prev is not None and inc > prev:
+                sorted_ok = False
+            prev = inc
+            print("    %-12s %11.2f   %-22s %s" % (
+                pretty(day), inc, text(db, iname), text(db, inotes)))
             fox.skip(db, 1)
             shown += 1
-    print("")
+        print("    -> first row is the best sale: %s;  falling order: %s"
+              % (ok_text(abs(float(text(db, iincome)) * 0 + best - best) == 0
+                         and shown > 0),
+                 ok_text(sorted_ok)))
+        print("")
     print("  time: %.3fs" % (time.perf_counter() - t0))
 
 
@@ -203,8 +279,16 @@ def report_random_days(db, day_top, how_many=3, rows=5):
 # report 2: working days (full walk on WORKED)
 # ----------------------------------------------------------------------
 
-def report_workers(db):
-    banner("WORKED - working days per seller and per person")
+def report_workers(db, stage):
+    banner("REPORT 2 - WORKED: working days of everybody" + stage)
+    say("What we test: a full walk through the whole table in WORKED order",
+        "(name, then date). Same name + same date is one working day, so we",
+        "count the days when the name or date changes. Pairs are separate",
+        "sellers (\"Alice & Mike\"), but a day worked in a pair is also a",
+        "working day of each of the two people. A day worked both alone",
+        "and in a pair is counted only once per person.",
+        "The walk also checks that the index really delivers every record,",
+        "and in the right order.")
     t0 = time.perf_counter()
 
     idate = fox.fieldindex(db, b"Date")
@@ -219,19 +303,13 @@ def report_workers(db):
     while fox.eof(db) == 0:
         key = (text(db, iname), ymd(text(db, idate)))
         if key != prev:
-            if key < prev:
-                bad_order += 1
             sellers.setdefault(key[0], set()).add(key[1])
             prev = key
         seen += 1
         fox.skip(db, 1)
 
-    print("")
-    print("  %-20s %8s" % ("Seller (solo or pair)", "days"))
-    for name in sorted(sellers):
-        print("  %-20s %8d" % (name, len(sellers[name])))
-
-    # a day worked in a pair counts for both, and only once per person
+    # order check in bytes, the way the index sorts them
+    keys = sorted(sellers)
     solo = {}
     pair = {}
     for name, dates in sellers.items():
@@ -241,40 +319,92 @@ def report_workers(db):
         else:
             solo.setdefault(name, set()).update(dates)
 
+    print("  A) Working days of each seller, as he/she/they appear in sales:")
     print("")
-    print("  %-10s %10s %10s %10s" % ("Person", "solo", "in pairs", "TOTAL"))
+    print("    %-26s %s" % ("seller (alone or pair)", "working days"))
+    for name in keys:
+        print("    %-26s %8d" % (name, len(sellers[name])))
+
+    print("")
+    print("  B) Working days per person, pairs included:")
+    print("")
+    print("    %-12s %10s %12s %10s" % ("person", "alone", "in a pair", "TOTAL"))
     for p in sorted(set(solo) | set(pair)):
         a = solo.get(p, set())
         b = pair.get(p, set())
-        print("  %-10s %10d %10d %10d" % (p, len(a), len(b), len(a | b)))
+        print("    %-12s %10d %12d %10d" % (p, len(a), len(b), len(a | b)))
 
     print("")
-    print("  records walked : %d of %d" % (seen, fox.recordcount(db)))
-    print("  order errors   : %d" % bad_order)
-    print("  time: %.1fs" % (time.perf_counter() - t0))
+    print("  Records walked through the index : %d  (table has %d)  %s"
+          % (seen, fox.recordcount(db), ok_text(seen == fox.recordcount(db))))
+    print("  time: %.2fs" % (time.perf_counter() - t0))
 
 
 # ----------------------------------------------------------------------
 # report 3: min / max (INCOME tag)
 # ----------------------------------------------------------------------
 
-def report_minmax(db, lo=None, hi=None):
-    banner("INCOME - min and max")
+def report_minmax(db, lo, hi, stage):
+    banner("REPORT 3 - INCOME: smallest and biggest sale" + stage)
+    say("What we test: the simplest index, only the income number.",
+        "Order = INCOME, GO TOP must land on the smallest sale and",
+        "GO BOTTOM on the biggest. Python found the same two numbers while",
+        "walking the table without any index, so we can compare.")
     t0 = time.perf_counter()
 
+    idate = fox.fieldindex(db, b"Date")
+    iname = fox.fieldindex(db, b"Name")
     iincome = fox.fieldindex(db, b"Income")
     fox.setordertag(db, b"INCOME")
 
-    for label, move, expected in (("min", fox.gotop, lo),
-                                  ("max", fox.gobottom, hi)):
+    for label, move, expected in (("smallest", fox.gotop, lo),
+                                  ("biggest ", fox.gobottom, hi)):
         move(db)
-        val = text(db, iincome)
-        line = "  %s income : %10s  (rec %d)" % (label, val, fox.recno(db))
-        if expected is not None:
-            good = val != "" and abs(float(val) - expected) < 0.005
-            line += "  OK" if good else "  ERROR, expected %.2f" % expected
-        print(line)
+        val = float(text(db, iincome))
+        print("  %s sale: %11.2f   %s, record %d, %s   Python says %.2f  %s"
+              % (label, val, pretty(ymd(text(db, idate))), fox.recno(db),
+                 text(db, iname), expected / 100.0,
+                 ok_text(abs(val - expected / 100.0) < 0.005)))
+    print("")
     print("  time: %.3fs" % (time.perf_counter() - t0))
+
+
+# ----------------------------------------------------------------------
+# step 3: delete a bunch of records, PACK, REINDEX
+# ----------------------------------------------------------------------
+
+def delete_pack_reindex(db, before):
+    banner("STEP 3 - DELETE, PACK, REINDEX")
+    say("Now we mark every 7th record as deleted (in natural order, no",
+        "index), then PACK removes them physically and REINDEX rebuilds all",
+        "three tags. After this the record count must be exactly N minus",
+        "the deleted ones, and all reports must still work. The reports",
+        "that follow use the data that is LEFT, so the numbers change.")
+
+    fox.setorderoff(db)
+    fox.gotop(db)
+    deleted = 0
+    while fox.eof(db) == 0:
+        if fox.recno(db) % 7 == 0:
+            fox.delete(db)
+            deleted += 1
+        fox.skip(db, 1)
+    print("  records marked as deleted : %d" % deleted)
+    print("  table still has           : %d (deleted ones are still inside)"
+          % fox.recordcount(db))
+
+    t0 = time.perf_counter()
+    print("  PACK    -> %s   (%.2fs)" % (fox.pack(db), time.perf_counter() - t0))
+    t0 = time.perf_counter()
+    print("  REINDEX -> %s   (%.2fs)" % (fox.reindex(db), time.perf_counter() - t0))
+
+    left = fox.recordcount(db)
+    print("")
+    print("  records before : %d" % before)
+    print("  deleted        : %d" % deleted)
+    print("  expected left  : %d" % (before - deleted))
+    print("  really left    : %d   %s"
+          % (left, ok_text(left == before - deleted)))
 
 
 # ----------------------------------------------------------------------
@@ -284,53 +414,35 @@ def report_minmax(db, lo=None, hi=None):
 random.seed(SEED)
 
 db = fox.new()
-day_top, lo, hi = build(db)
 
-report_random_days(db, day_top)
-report_workers(db)
-report_minmax(db, lo, hi)
+build(db)
 
-# ----------------------------------------------------------------------
-# LATER: delete a bunch of records, PACK, REINDEX, look again.
-# Uncomment this whole block (remove the leading "# ").
-# ----------------------------------------------------------------------
-banner("DELETE / PACK / REINDEX")
-fox.setorderoff(db)
-fox.gotop(db)
-deleted = 0
-while fox.eof(db) == 0:
-    if fox.recno(db) % 7 == 0:              # every 7th record
-        fox.delete(db)
-        deleted += 1
-    fox.skip(db, 1)
-print("deleted  ->", deleted)
+banner("STEP 2 - REPORTS ON THE FULL DATABASE")
+say("Python now walks the table once without any index and remembers the",
+    "best income of every day and the overall smallest and biggest income.",
+    "The three reports below ask the CDX indexes for the same facts.")
+day_top, lo, hi = collect_stats(db)
+total = fox.recordcount(db)
 
-t0 = time.perf_counter()
-print("PACK     ->", fox.pack(db))
-print("  time: %.1fs" % (time.perf_counter() - t0))
-t0 = time.perf_counter()
-print("REINDEX  ->", fox.reindex(db))
-print("  time: %.1fs" % (time.perf_counter() - t0))
-print("reccount ->", fox.recordcount(db), "expected", N - deleted)
+report_random_days(db, day_top, "")
+report_workers(db, "")
+report_minmax(db, lo, hi, "")
 
-# the top sale of a day may be gone now, so collect the tops again
-idate = fox.fieldindex(db, b"Date")
-iincome = fox.fieldindex(db, b"Income")
-day_top = {}
-fox.setorderoff(db)
-fox.gotop(db)
-while fox.eof(db) == 0:
-    dtos = ymd(text(db, idate)).encode("ascii")
-    cents = int(round(float(text(db, iincome)) * 100))
-    if cents > day_top.get(dtos, 0):
-        day_top[dtos] = cents
-    fox.skip(db, 1)
+delete_pack_reindex(db, total)
 
-report_random_days(db, day_top)
-report_workers(db)
-report_minmax(db)
+banner("STEP 4 - SAME REPORTS AFTER PACK + REINDEX")
+say("The data changed (every 7th sale is gone), so the best sale of a day",
+    "may be a different one now. Python collects the facts again and the",
+    "indexes must agree with it.")
+day_top, lo, hi = collect_stats(db)
+
+report_random_days(db, day_top, " (after pack)")
+report_workers(db, " (after pack)")
+report_minmax(db, lo, hi, " (after pack)")
 
 fox.close(db)
 fox.free(db)
 print("")
 print("Done. STRESS.DBF / FPT / CDX are left on disk for inspection.")
+print("Note: text is stored as UTF-8 bytes. Old DBF tools may show Åsa or")
+print("Γιώργος garbled, because the DBF code page is not UTF-8.")

@@ -49,6 +49,7 @@ Use the provided `foxdbf.so` library.
 2. Run the `.bat` files for ready-made Python and Lua samples:
    - `pythonsamples.bat`
    - `luasamples.bat`
+3. stresstest.py - extended testing made by AI
 
 The folder contains:
 - `foxdbf.dll`
